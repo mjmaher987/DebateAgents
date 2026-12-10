@@ -1,26 +1,40 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+@theme {
+  --color-navy: #111827;
+  --color-navy-2: #1b2438;
+  --color-blue: #2b83ff;
+  --color-crimson: #f24b59;
+  --color-gold: #f5be52;
+  --color-off: #f8fafc;
+  --font-display: var(--font-display), ui-sans-serif, system-ui;
+  --font-sans: var(--font-body), ui-sans-serif, system-ui;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
-
+html { color-scheme: dark; }
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background:
+    radial-gradient(60rem 30rem at 0% 0%, rgba(43, 131, 255, 0.18), transparent 60%),
+    radial-gradient(60rem 30rem at 100% 0%, rgba(242, 75, 89, 0.18), transparent 60%),
+    #0b1120;
+  color: var(--color-off);
+  min-height: 100vh;
+}
+
+:focus-visible { outline: 3px solid var(--color-gold); outline-offset: 3px; border-radius: 6px; }
+
+@keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+@keyframes shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-6px) rotate(-2deg); } 40% { transform: translateX(6px) rotate(2deg); } 60% { transform: translateX(-4px); } 80% { transform: translateX(4px); } }
+@keyframes nod { 0%, 100% { transform: rotate(0); } 30% { transform: rotate(4deg) translateY(3px); } 60% { transform: rotate(-2deg); } }
+@keyframes pop { 0% { opacity: 0; transform: scale(.6); } 40% { opacity: 1; transform: scale(1.1); } 100% { opacity: 0; transform: scale(1) translateY(-14px); } }
+@keyframes fadein { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+.anim-bob { animation: bob 2.4s ease-in-out infinite; }
+.anim-angry { animation: shake .5s ease-in-out 1; }
+.anim-agree { animation: nod .7s ease-in-out 1; }
+.anim-pop { animation: pop 1.2s ease-out 1 forwards; }
+.anim-fade { animation: fadein .25s ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }
