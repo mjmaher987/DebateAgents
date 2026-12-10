@@ -8,13 +8,18 @@ import type { z } from "zod";
  * schema mismatch) moves to the next provider.
  */
 
+// Order verified 2026-12-10: models that answered with reasoning disabled first; gemma variants were
+// rate-limited upstream at the time; muse-ember requires reasoning so it is a last resort.
 const DEFAULT_OPENROUTER_MODELS = [
-  "google/gemma-4-31b-it:free",
-  "nvidia/nemotron-3.5-super-vl:free",
-  "meta/muse-ember-1.1:free",
-  "google/gemma-4-26b-a4b-it:free",
   "nvidia/nemotron-3.5-lightning:free",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "google/gemma-4-31b-it:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "meta/muse-ember-1.1:free",
 ];
+
+/** Malformed/empty model output: worth one retry on the same provider. */
+class SchemaError extends Error {}
 
 interface Target {
   name: string; // e.g. "ollama:qwen3:8b"
@@ -59,21 +64,39 @@ async function callOllama(t: Target, o: CallOpts): Promise<string> {
   return data.message?.content ?? "";
 }
 
+/**
+ * OpenRouter: ask for reasoning to be disabled so free reasoning models don't burn the token budget
+ * and return null content. Some endpoints make reasoning mandatory (HTTP 400); then retry with low
+ * effort, the reasoning excluded from the reply, and a larger budget.
+ */
 async function callOpenAI(t: Target, o: CallOpts): Promise<string> {
-  const res = await t.client!.chat.completions.create(
-    {
-      model: t.model,
-      temperature: o.temperature,
-      max_tokens: o.maxTokens,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: o.system },
-        { role: "user", content: o.user },
-      ],
-    },
-    { timeout: t.timeoutMs },
-  );
-  return res.choices[0]?.message?.content ?? "";
+  const create = (reasoning: Record<string, unknown>, maxTokens: number) =>
+    t.client!.chat.completions.create(
+      {
+        model: t.model,
+        temperature: o.temperature,
+        max_tokens: maxTokens,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: o.system },
+          { role: "user", content: o.user },
+        ],
+        // OpenRouter-specific field, not in the OpenAI types.
+        ...({ reasoning } as object),
+      },
+      { timeout: t.timeoutMs },
+    );
+  let res;
+  try {
+    res = await create({ enabled: false }, o.maxTokens);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "";
+    if (!/reasoning/i.test(msg)) throw e;
+    res = await create({ effort: "low", exclude: true }, o.maxTokens * 3);
+  }
+  const content = res.choices[0]?.message?.content;
+  if (!content) throw new SchemaError(`empty content (finish_reason=${res.choices[0]?.finish_reason ?? "?"})`);
+  return content;
 }
 
 let ollamaUp: { ok: boolean; at: number } | null = null;
@@ -138,7 +161,6 @@ export function extractJson(raw: string): unknown {
 }
 
 export class NoProviderError extends Error {}
-class SchemaError extends Error {}
 
 export async function generateJson<T extends z.ZodTypeAny>(opts: {
   system: string;
