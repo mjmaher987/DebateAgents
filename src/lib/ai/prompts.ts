@@ -24,10 +24,15 @@ const ROUND_TASK = [
   "Round 3 (Final defense): answer the opponent's strongest point, make at least one meaningful concession, and close your case.",
 ];
 
-export function transcriptText(turns: Turn[]): string {
+/** Transcript; when `me` is given, turns are labeled YOU / OPPONENT so the speaker never rebuts itself. */
+export function transcriptText(turns: Turn[], me?: Side): string {
   if (!turns.length) return "(no turns yet)";
   return turns
-    .map((t) => `[${ROUND_NAMES[t.round - 1]} | ${t.speaker === "pro" ? "FOR" : "AGAINST"}] ${t.argument}`)
+    .map((t) => {
+      const side = t.speaker === "pro" ? "FOR" : "AGAINST";
+      const who = me ? (t.speaker === me ? `YOU (${side})` : `OPPONENT (${side})`) : side;
+      return `[${ROUND_NAMES[t.round - 1]} | ${who}] ${t.argument}`;
+    })
     .join("\n");
 }
 
@@ -46,10 +51,10 @@ Reply with ONLY a JSON object:
 {"argument": string (45-75 words), "emotion": "neutral"|"angry"|"happy"|"agree", "heat": integer 0-100, "concession": string or null}
 "emotion" is your character's acting cue for this turn: "angry" = forceful disagreement, "happy" = confident or pleased, "agree" = acknowledging a specific opponent point, "neutral" otherwise. "heat" is how intense the moment feels. "concession" is a specific point you grant the opponent, or null.`;
   const user = `Proposition: """${args.proposition}"""
-Transcript so far:
-${transcriptText(args.turns)}
+Transcript so far (YOU = your own earlier turns, OPPONENT = the other side):
+${transcriptText(args.turns, args.side)}
 
-Your task: ${ROUND_TASK[args.round - 1]}`;
+Your task: ${ROUND_TASK[args.round - 1]} Only rebut OPPONENT claims; never argue against your own side.`;
   return { system, user };
 }
 
@@ -59,7 +64,8 @@ Anger or confidence is never evidence of a better argument. Evidence has NOT bee
 ${GUARDRAILS}
 Score each side 0-10 on: reasoning, evidence (quality, not confidence), rebuttal (relevance to the opponent's actual claims), consistency, clarity. A tie is acceptable when justified.
 Reply with ONLY a JSON object:
-{"scores":{"pro":{"reasoning":n,"evidence":n,"rebuttal":n,"consistency":n,"clarity":n},"con":{...same keys}},
+{"scores":{"pro":{"reasoning":<0-10>,"evidence":<0-10>,"rebuttal":<0-10>,"consistency":<0-10>,"clarity":<0-10>},"con":{"reasoning":<0-10>,"evidence":<0-10>,"rebuttal":<0-10>,"consistency":<0-10>,"clarity":<0-10>}},
+(replace every <0-10> with a plain integer you choose for THIS debate; use exactly these key names)
  "summary": string (60-110 words: strongest points, shortcomings, and a conditional recommendation such as "If X matters most, ..."),
  "strongestPro": string, "strongestCon": string,
  "agreements": [up to 3 short strings], "uncertainties": [up to 3 short strings, including possible fallacies]}`;
