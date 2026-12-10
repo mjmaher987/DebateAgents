@@ -18,10 +18,62 @@ const DEFAULT_OPENROUTER_MODELS = [
 
 interface Target {
   name: string; // e.g. "ollama:qwen3:8b"
-  client: OpenAI;
+  client: OpenAI | null; // null = local Ollama via its native /api/chat
+  baseUrl?: string;
   model: string;
   timeoutMs: number;
   local: boolean;
+}
+
+interface CallOpts {
+  system: string;
+  user: string;
+  maxTokens: number;
+  temperature: number;
+}
+
+/**
+ * Ollama's native API is used instead of its OpenAI-compatible /v1 endpoint because only the native
+ * API reliably honors think:false for Qwen3; through /v1 the model can spend the whole token budget
+ * on a reasoning trace and return empty content.
+ */
+async function callOllama(t: Target, o: CallOpts): Promise<string> {
+  const res = await fetch(`${t.baseUrl}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(t.timeoutMs),
+    body: JSON.stringify({
+      model: t.model,
+      stream: false,
+      think: false,
+      format: "json",
+      options: { temperature: o.temperature, num_predict: o.maxTokens },
+      messages: [
+        { role: "system", content: o.system },
+        { role: "user", content: o.user },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 120)}`);
+  const data = (await res.json()) as { message?: { content?: string } };
+  return data.message?.content ?? "";
+}
+
+async function callOpenAI(t: Target, o: CallOpts): Promise<string> {
+  const res = await t.client!.chat.completions.create(
+    {
+      model: t.model,
+      temperature: o.temperature,
+      max_tokens: o.maxTokens,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: o.system },
+        { role: "user", content: o.user },
+      ],
+    },
+    { timeout: t.timeoutMs },
+  );
+  return res.choices[0]?.message?.content ?? "";
 }
 
 let ollamaUp: { ok: boolean; at: number } | null = null;
@@ -50,7 +102,8 @@ async function targets(): Promise<Target[]> {
   if (!disableLocal && (await ollamaAvailable(base, localModel))) {
     list.push({
       name: `ollama:${localModel}`,
-      client: new OpenAI({ baseURL: `${base}/v1`, apiKey: "ollama", maxRetries: 0 }),
+      client: null,
+      baseUrl: base,
       model: localModel,
       timeoutMs: 120_000,
       local: true,
@@ -80,11 +133,12 @@ export function extractJson(raw: string): unknown {
   const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```(?:json)?/gi, "");
   const start = cleaned.indexOf("{");
   const end = cleaned.lastIndexOf("}");
-  if (start < 0 || end <= start) throw new Error("No JSON object in model output");
+  if (start < 0 || end <= start) throw new SchemaError("No JSON object in model output");
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
 export class NoProviderError extends Error {}
+class SchemaError extends Error {}
 
 export async function generateJson<T extends z.ZodTypeAny>(opts: {
   system: string;
@@ -100,31 +154,34 @@ export async function generateJson<T extends z.ZodTypeAny>(opts: {
     );
   }
   const errors: string[] = [];
+  const call: CallOpts = {
+    system: opts.system,
+    user: opts.user,
+    maxTokens: opts.maxTokens ?? 600,
+    temperature: opts.temperature ?? 0.7,
+  };
   for (const t of list) {
-    try {
-      const res = await t.client.chat.completions.create(
-        {
-          model: t.model,
-          temperature: opts.temperature ?? 0.7,
-          max_tokens: opts.maxTokens ?? 600,
-          response_format: { type: "json_object" },
-          messages: [
-            // "/no_think" disables Qwen3's reasoning trace locally so turns stay fast.
-            { role: "system", content: t.local ? `${opts.system}\n/no_think` : opts.system },
-            { role: "user", content: opts.user },
-          ],
-        },
-        { timeout: t.timeoutMs },
-      );
-      const content = res.choices[0]?.message?.content ?? "";
-      const parsed = opts.schema.safeParse(extractJson(content));
-      if (!parsed.success) throw new Error(`schema: ${parsed.error.issues[0]?.message ?? "invalid"}`);
-      return { data: parsed.data, model: t.name };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      errors.push(`${t.name}: ${msg.slice(0, 160)}`);
-      console.warn(`[llm] ${t.name} failed: ${msg.slice(0, 200)}`);
-      if (t.local) ollamaUp = null; // re-probe next time
+    // Up to 2 attempts per provider: a second try often fixes malformed JSON; network errors move on.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const content = t.local ? await callOllama(t, call) : await callOpenAI(t, call);
+        const parsed = opts.schema.safeParse(extractJson(content));
+        if (!parsed.success) {
+          const issue = parsed.error.issues[0];
+          console.warn(`[llm] ${t.name} schema mismatch at ${issue?.path.join(".")}; output starts: ${content.slice(0, 400)}`);
+          throw new SchemaError(`schema: ${issue?.path.join(".") || "root"} ${issue?.message ?? "invalid"}`);
+        }
+        return { data: parsed.data, model: t.name };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        errors.push(`${t.name}#${attempt}: ${msg.slice(0, 160)}`);
+        console.warn(`[llm] ${t.name} attempt ${attempt} failed: ${msg.slice(0, 200)}`);
+        const retryable = e instanceof SchemaError || e instanceof SyntaxError;
+        if (!retryable) {
+          if (t.local) ollamaUp = null; // re-probe next time
+          break;
+        }
+      }
     }
   }
   throw new Error(`All LLM providers failed. ${errors.join(" | ")}`);
