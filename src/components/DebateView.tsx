@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Avatar } from "@/components/Avatar";
+import { useSpeech } from "@/lib/voice/useSpeech";
 import { ROUND_NAMES, slot, TOTAL_TURNS } from "@/lib/schedule";
 import { CRITERIA, type Emotion, type PublicDebate, type Side, type Turn, type Winner } from "@/types/debate";
 
@@ -28,6 +29,9 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState(initial.status === "failed" ? initial.last_error ?? "The last step failed." : "");
   const inflight = useRef(false);
+  const voice = useSpeech();
+  const spokenTurn = useRef(-1); // `shown` value whose turn was last read aloud
+  const spokenVerdict = useRef(false);
 
   const total = d.turns.length;
   const done = d.status === "completed";
@@ -53,14 +57,35 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
   }, [d.id, d.current_turn, d.is_owner, done]);
 
   // Auto-play: reveal stored turns one by one, then generate more if this viewer owns the debate.
+  // With voice on, the next turn waits until the current one has been read aloud. Generation of the
+  // next turn still starts right away, so it is usually ready by the time speech ends.
   useEffect(() => {
     if (paused || error) return;
     if (!allShown) {
-      const t = setTimeout(() => setShown((s) => s + 1), shown === 0 ? 400 : 2600);
+      if (voice.enabled && voice.speaking) return;
+      const delay = shown === 0 ? 400 : voice.enabled ? 700 : 2600;
+      const t = setTimeout(() => setShown((s) => s + 1), delay);
       return () => clearTimeout(t);
     }
     if (!done && d.is_owner && !generating) generate();
-  }, [paused, error, allShown, shown, done, d.is_owner, generating, generate]);
+  }, [paused, error, allShown, shown, done, d.is_owner, generating, generate, voice.enabled, voice.speaking]);
+
+  // Voice: read each newly revealed turn aloud (opt-in only; never autoplays).
+  useEffect(() => {
+    if (!voice.enabled || paused || shown === 0 || spokenTurn.current === shown) return;
+    const t = d.turns[shown - 1];
+    if (!t) return;
+    spokenTurn.current = shown;
+    voice.speak(t.speaker, t.concession ? `${t.argument} I'll concede this: ${t.concession}` : t.argument);
+  }, [voice, paused, shown, d.turns]);
+
+  // Pause/resume speech together with playback (only when the paused flag actually changes).
+  const { enabled: voiceOn, pause: pauseVoice, resume: resumeVoice } = voice;
+  useEffect(() => {
+    if (!voiceOn) return;
+    if (paused) pauseVoice();
+    else resumeVoice();
+  }, [paused, voiceOn, pauseVoice, resumeVoice]);
 
   // Non-owners watching a live debate: poll for new turns.
   useEffect(() => {
@@ -85,7 +110,20 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
   const showVerdict = done && allShown && d.verdict;
   const heat = current?.heat ?? null;
 
+  // Voice: the judge reads the verdict once it is shown.
+  useEffect(() => {
+    if (!voice.enabled || !showVerdict || !d.verdict || spokenVerdict.current) return;
+    if (voice.speaking) return; // let the final turn finish first
+    spokenVerdict.current = true;
+    const v = d.verdict;
+    const result = v.winner === "tie" ? "It's a tie." : `${v.winner === "pro" ? "The for side" : "The against side"} wins on points.`;
+    voice.speak("judge", `${result} ${v.summary}`);
+  }, [voice, showVerdict, d.verdict]);
+
   function replay() {
+    voice.cancel();
+    spokenTurn.current = -1;
+    spokenVerdict.current = false;
     setShown(0);
     setPaused(false);
   }
@@ -133,7 +171,11 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
                   <p className={`font-display text-lg font-extrabold text-${color} sm:text-xl`}>{side === "pro" ? "FOR" : "AGAINST"}</p>
                   <p className="text-xs text-white/60">{side === "pro" ? d.pro_persona : d.con_persona}</p>
                 </div>
-                {active && <span className="rounded-full bg-gold px-2 py-0.5 text-[10px] font-extrabold text-navy uppercase sm:text-xs">Speaking</span>}
+                {active && (
+                  <span className="rounded-full bg-gold px-2 py-0.5 text-[10px] font-extrabold text-navy uppercase sm:text-xs">
+                    {voice.speaking === side ? "🔊 Speaking" : "Speaking"}
+                  </span>
+                )}
               </div>
               <div className="relative mx-auto mt-2 aspect-square w-full max-w-[220px]">
                 <div
@@ -191,7 +233,7 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
           </button>
         ) : null}
         {!allShown && (
-          <button onClick={() => setShown((s) => Math.min(total, s + 1))} className="rounded-full border border-white/20 px-4 py-2 text-sm font-semibold hover:bg-white/10">
+          <button onClick={() => { voice.cancel(); setShown((s) => Math.min(total, s + 1)); }} className="rounded-full border border-white/20 px-4 py-2 text-sm font-semibold hover:bg-white/10">
             Next Turn
           </button>
         )}
@@ -203,6 +245,15 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
         {done && allShown && (
           <button onClick={replay} className="rounded-full border border-white/20 px-4 py-2 text-sm font-semibold hover:bg-white/10">
             Replay
+          </button>
+        )}
+        {voice.supported && (
+          <button
+            onClick={voice.toggle}
+            aria-pressed={voice.enabled}
+            className={`rounded-full border px-4 py-2 text-sm font-semibold ${voice.enabled ? "border-gold bg-gold/15 text-gold" : "border-white/20 hover:bg-white/10"}`}
+          >
+            {voice.enabled ? "🔊 Voice on" : "🔇 Voice off"}
           </button>
         )}
         <CopyLink />
@@ -227,7 +278,7 @@ export function DebateView({ initial }: { initial: PublicDebate }) {
         </div>
       )}
 
-      <JudgeSection d={d} showVerdict={!!showVerdict} judging={generating && !nextSlot} />
+      <JudgeSection d={d} showVerdict={!!showVerdict} judging={generating && !nextSlot} talking={voice.speaking === "judge"} />
       {showVerdict && <StanceSection d={d} />}
       {showVerdict && <VoteSection d={d} />}
 
@@ -271,17 +322,17 @@ function CopyLink() {
   );
 }
 
-function JudgeSection({ d, showVerdict, judging }: { d: PublicDebate; showVerdict: boolean; judging: boolean }) {
+function JudgeSection({ d, showVerdict, judging, talking }: { d: PublicDebate; showVerdict: boolean; judging: boolean; talking: boolean }) {
   const v = d.verdict;
   const emo: Emotion = showVerdict ? "happy" : judging ? "thinking" : "neutral";
   return (
     <section aria-label="Judge" className="rounded-3xl border border-gold/30 bg-navy-2/80 p-4 sm:p-6">
       <div className="flex items-center gap-4">
-        <div className="h-20 w-20 shrink-0 sm:h-24 sm:w-24"><Avatar who="judge" emotion={emo} /></div>
+        <div className={`h-20 w-20 shrink-0 sm:h-24 sm:w-24 ${talking ? "anim-bob" : ""}`}><Avatar who="judge" emotion={emo} /></div>
         <div>
           <p className="font-display text-xl font-extrabold text-gold">Judge Bot</p>
           <p className="text-sm text-white/70">
-            {showVerdict ? "Here is my assessment." : judging ? "Reviewing every argument…" : "I'll score both sides after all three rounds."}
+            {talking ? "🔊 Reading the verdict…" : showVerdict ? "Here is my assessment." : judging ? "Reviewing every argument…" : "I'll score both sides after all three rounds."}
           </p>
         </div>
       </div>
